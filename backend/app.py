@@ -4,8 +4,8 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import List, Optional
+from pydantic import BaseModel, Field
+from typing import List, Literal, Optional
 from google.oauth2 import id_token
 from google.auth.transport import requests as google_requests
 
@@ -22,14 +22,9 @@ app.add_middleware(
 )
 
 # Load Knowledge Base
-KB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "skincare_kb.json")
-try:
-    with open(KB_PATH, "r") as f:
-        KB = json.load(f)
-except Exception as e:
-    # Fallback to local directory if relative directory resolver differs
-    with open("skincare_kb.json", "r") as f:
-        KB = json.load(f)
+KB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skincare_kb.json")
+with open(KB_PATH, "r") as f:
+    KB = json.load(f)
 
 INGREDIENTS = KB["ingredients"]
 EXPLICIT_PAIRS = KB["explicit_pairs"]
@@ -131,19 +126,29 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import requests
 from validate_response import validate_response
 
-SYSTEM_PROMPT = """You are a skincare guidance assistant.
-- Answer user questions DIRECTLY and ACTIONABLY in the very first sentence.
-- Provide clear routine guidance (e.g. alternate nights, morning vs. night).
-- Do not list long general ingredient definitions unless explicitly asked.
-- Keep medical disclaimers to a single brief sentence at the end.
-- You are an educational guide, not a dermatologist."""
+# Must match the system prompt used in the fine-tuning data (raw_train.jsonl /
+# raw_valid.jsonl): the model was trained with this exact prompt, so serving
+# with a different one degrades output (e.g. repeated disclaimers).
+SYSTEM_PROMPT = (
+    "You are a skincare guidance assistant. You provide general, educational "
+    "skincare information — you are not a substitute for a dermatologist. "
+    "Always include a brief disclaimer when giving routine or ingredient "
+    "advice involving actives."
+)
+
+# Limits that keep requests within the 3B model's context window.
+MAX_HISTORY_MESSAGES = 10      # most recent user/assistant turns sent to the model
+MAX_MESSAGE_CHARS = 4000       # per message
+MAX_REQUEST_MESSAGES = 200     # reject absurdly large payloads outright
 
 class Message(BaseModel):
-    role: str
-    content: str
+    # Only user/assistant turns are accepted; the system prompt is set server-side
+    # so clients cannot override the model's instructions.
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
 
 class ChatRequest(BaseModel):
-    messages: List[Message]
+    messages: List[Message] = Field(min_length=1, max_length=MAX_REQUEST_MESSAGES)
 
 class GoogleAuthPayload(BaseModel):
     credential: str
@@ -152,7 +157,13 @@ class GoogleAuthPayload(BaseModel):
 def chat_endpoint(payload: ChatRequest):
     # Prepend system prompt
     formatted_messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    for msg in payload.messages:
+    history = payload.messages[-MAX_HISTORY_MESSAGES:]
+    # Trimming can leave an assistant turn first; the chat should start with the user.
+    while history and history[0].role != "user":
+        history = history[1:]
+    if not history:
+        raise HTTPException(status_code=422, detail="Conversation must contain a user message.")
+    for msg in history:
         formatted_messages.append({"role": msg.role, "content": msg.content})
 
     # Forward to mlx_lm.server

@@ -20,9 +20,13 @@ USAGE:
 """
 
 import json
+import os
 import re
 
-with open("skincare_kb.json") as f:
+# Resolve the KB next to this file so imports work from any working directory.
+KB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "skincare_kb.json")
+
+with open(KB_PATH) as f:
     KB = json.load(f)
 
 INGREDIENTS = KB["ingredients"]
